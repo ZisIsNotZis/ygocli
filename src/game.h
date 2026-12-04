@@ -201,6 +201,8 @@ private:
     std::vector<uint32_t> deck_main_extra_, deck_side_;
     bool joined_ = false, started_ = false;
     int my_type_ = -1;
+    int duel_timer_seat_ = -1;  // 0 or 1 only after a duelist MSG_START
+    int duel_view_seat_ = 0;    // engine seat for public you/opp labels; keep through DUEL_END
     bool ready_[4] = {false, false, false, false};
     int prompts_answered_ = 0, retries_ = 0;
     bool finished_ = false;

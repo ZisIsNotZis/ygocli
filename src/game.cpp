@@ -212,13 +212,29 @@ bool Game::ReadAndDispatch(std::string& err) {
     // Two-pass batch processing (CAVEAT from the engine's state machine): the
     // engine sets the prompted player's state to CTOS_TIME_CONFIRM and silently
     // drops a CTOS_RESPONSE arriving before the CTOS_TIME_CONFIRM. TIME_LIMIT
-    // and the prompt frame may arrive in either order in one batch, so ALL
-    // non-prompt packets must be handled before any prompt response is sent.
-    for (auto& pkt : pkts)
-        if (pkt.type != proto::StocType::GameMsg)
+    // and the prompt frame may arrive in either order in one batch, so the
+    // timer handshake must be handled before any prompt response is sent.
+    for (auto& pkt : pkts) {
+        if (pkt.type == proto::StocType::GameMsg) {
+            // Read only the timer seat in wire order: START and TIME_LIMIT may
+            // share this batch. Keep board/prompt dispatch in the second pass.
+            for (const auto& e : std::get<std::vector<proto::MsgEvent>>(pkt.body)) {
+                if (e.code == static_cast<uint8_t>(proto::MsgCode::MsgStart)) {
+                    const auto seat = std::get<proto::MsgStart>(e.payload).player_type;
+                    // Native single duel: 0/1 are duelists; 0x10/0x11 are observers.
+                    duel_timer_seat_ = seat <= 1 ? seat : -1;
+                }
+            }
+        } else if (pkt.type == proto::StocType::DuelEnd) {
+            duel_timer_seat_ = -1;
+        } else {
             HandlePacket(pkt);
+        }
+    }
+    // A coalesced DUEL_END must not hide or precede the preceding MSG_WIN in
+    // the public result. The timer reset above stays in first-pass wire order.
     for (auto& pkt : pkts)
-        if (pkt.type == proto::StocType::GameMsg)
+        if (pkt.type == proto::StocType::GameMsg || pkt.type == proto::StocType::DuelEnd)
             HandlePacket(pkt);
     return true;
 }
@@ -260,6 +276,7 @@ void Game::HandlePacket(const proto::StocPacket& pkt) {
         break;
     }
     case StocType::ChangeSide: {
+        duel_timer_seat_ = -1;
         SendFrame(CtosUpdateDeck(deck_main_extra_, deck_side_));
         break;
     }
@@ -268,7 +285,7 @@ void Game::HandlePacket(const proto::StocPacket& pkt) {
         // and the prompted player MUST reply CTOS_TIME_CONFIRM before their real
         // response is accepted.
         const auto& m = std::get<StocTimeLimit>(pkt.body);
-        if (m.player == static_cast<uint8_t>(my_type_ & 0x0f))
+        if (m.player == duel_timer_seat_)
             SendFrame(CtosNoData(CtosType::TimeConfirm));
         break;
     }
@@ -298,6 +315,7 @@ void Game::HandlePacket(const proto::StocPacket& pkt) {
         break;
     }
     case StocType::DuelStart:
+        duel_timer_seat_ = -1;
         LogNarration("[lobby] duel start");
         break;
     case StocType::DuelEnd:
@@ -437,6 +455,9 @@ void Game::HandleMsg(const proto::MsgEvent& e) {
     switch (static_cast<MsgCode>(e.code)) {
     case MsgCode::MsgStart: {
         const auto& m = std::get<MsgStart>(e.payload);
+        // Store board arrays in engine seat order. The rendering perspective
+        // comes from MSG_START, never from the pre-duel lobby slot.
+        duel_view_seat_ = m.player_type == 1 ? 1 : 0;
         board_.p[0].lp = m.lp[0];
         board_.p[1].lp = m.lp[1];
         board_.p[0].deck = m.deck[0];
@@ -450,7 +471,7 @@ void Game::HandleMsg(const proto::MsgEvent& e) {
         const auto& m = std::get<MsgNewTurn>(e.payload);
         board_.turn++;
         LogNarration("[T" + std::to_string(board_.turn) + "] " +
-                     std::string(m.player == 0 ? "you" : "opp") + "'s turn");
+                     std::string(m.player == duel_view_seat_ ? "you" : "opp") + "'s turn");
         break;
     }
     case MsgCode::MsgNewPhase: {
@@ -472,7 +493,7 @@ void Game::HandleMsg(const proto::MsgEvent& e) {
         const auto& m = std::get<MsgLp>(e.payload);
         board_.p[m.player].lp -= m.value;
         LogNarration("[T" + std::to_string(board_.turn) + "] " +
-                     std::string(m.player == 0 ? "you" : "opp") + " takes " +
+                     std::string(m.player == duel_view_seat_ ? "you" : "opp") + " takes " +
                      std::to_string(m.value) + " damage (LP " +
                      std::to_string(board_.p[m.player].lp) + ")");
         break;
@@ -481,7 +502,7 @@ void Game::HandleMsg(const proto::MsgEvent& e) {
         const auto& m = std::get<MsgLp>(e.payload);
         board_.p[m.player].lp += m.value;
         LogNarration("[T" + std::to_string(board_.turn) + "] " +
-                     std::string(m.player == 0 ? "you" : "opp") + " recovers " +
+                     std::string(m.player == duel_view_seat_ ? "you" : "opp") + " recovers " +
                      std::to_string(m.value) + " (LP " +
                      std::to_string(board_.p[m.player].lp) + ")");
         break;
@@ -536,8 +557,8 @@ void Game::HandleMsg(const proto::MsgEvent& e) {
     case MsgCode::MsgWin: {
         const auto& m = std::get<MsgWin>(e.payload);
         finished_ = true;
-        last_win_ = m.player == 0 ? "you win" : m.player == 1 ? "opponent wins"
-                                                              : "draw";
+        const bool won = m.player == duel_view_seat_;
+        last_win_ = m.player > 1 ? "draw" : (won ? "you win" : "opponent wins");
         LogNarration("[game] " + last_win_ + " (reason " + std::to_string(m.reason) + ")");
         break;
     }
@@ -839,12 +860,14 @@ void Game::BuildIdleCmd(const proto::MsgSelectIdleCmd& m) {
         prompt_.choices.push_back("activate " + CardName(cards_, m.activatable[i].code));
         prompt_.int_values.push_back((static_cast<int32_t>(i) << 16) | 5);
     }
-    if (m.to_bp)
+    if (m.to_bp) {
         prompt_.choices.push_back("to battle phase");
-    prompt_.int_values.push_back(6);
-    if (m.to_ep)
+        prompt_.int_values.push_back(6);
+    }
+    if (m.to_ep) {
         prompt_.choices.push_back("to end phase");
-    prompt_.int_values.push_back(7);
+        prompt_.int_values.push_back(7);
+    }
     prompt_.min = prompt_.max = 1;
 }
 
@@ -1029,7 +1052,9 @@ Json Game::ToolState(const Json&) {
         os << "(not connected)";
         return os.str();
     }
-    os << "LP " << board_.p[0].lp << ":" << board_.p[1].lp << " | turn "
+    const auto& you = board_.p[duel_view_seat_];
+    const auto& opp = board_.p[1 - duel_view_seat_];
+    os << "LP " << you.lp << ":" << opp.lp << " | turn "
        << board_.turn << " | " << PhaseName(board_.phase) << "\n";
     auto zone_str = [&](const PlayerBoard& p, const char* who) {
         os << who << ": ";
@@ -1052,9 +1077,9 @@ Json Game::ToolState(const Json&) {
         os << "grave " << p.grave << " | removed " << p.removed << " | deck "
            << p.deck << " | extra " << p.extra;
     };
-    zone_str(board_.p[0], "you");
+    zone_str(you, "you");
     os << "\n";
-    zone_str(board_.p[1], "opp");
+    zone_str(opp, "opp");
     os << "\n";
     if (prompt_.kind != Prompt::kNone) {
         if (prompt_.cancelable)
